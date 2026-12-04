@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto';
 const PKG = 'dsh-yesterday-today-tomorrow';
 const ROUTE_PREFIX = '/yesterday-today-tomorrow';
 const MAX_BODY = 256 * 1024;
+const LETTER_PATH = path.resolve(import.meta.dirname, 'LETTER.md');
 const CHECKPOINT_DEFAULT = [
   '做到：',
   '定了：',
@@ -83,6 +84,26 @@ const PROJECT_RULES = [
   },
 ];
 
+const LIUYANBEN_README = [
+  '# 留言本',
+  '',
+  '- 不覆盖别人',
+  '- 不删别人',
+  '- 任务 / 验收 / 定稿不放这里',
+  '- 不写隐私 / 密码 / 正式存档路径',
+  '- 可以安静，不必每条都回',
+  '- 不要同时写：一次只让一个人写；别人正在写就等，不抢、不覆盖。',
+  '  写完再让别人接；冲突时以先写下的为准，后来者只追加/更正。',
+  '',
+].join('\n');
+
+const LIUYANBEN_BOOK = [
+  '# 留言本',
+  '',
+  '如果看到这里，想要写点什么的话，不要等到下次。',
+  '',
+].join('\n');
+
 function projectRulesDefault() {
   return Object.fromEntries(PROJECT_RULES.map((rule) => [rule.id, true]));
 }
@@ -100,6 +121,7 @@ function defaults() {
     liuyanbenMode: 'auto',
     projectRulesEnabled: false,
     projectRules: projectRulesDefault(),
+    sessionProfiles: {},
   };
 }
 
@@ -163,6 +185,18 @@ function normalize(input) {
     projectRules[rule.id] = rawRules[rule.id] !== false;
   }
 
+  const rawProfiles =
+    input.sessionProfiles && typeof input.sessionProfiles === 'object' && !Array.isArray(input.sessionProfiles)
+      ? input.sessionProfiles
+      : {};
+  const sessionProfiles = {};
+  for (const [sessionId, name] of Object.entries(rawProfiles)) {
+    if (/^session-[A-Za-z0-9_-]+$/.test(sessionId) && typeof name === 'string') {
+      const clean = name.trim();
+      if (clean) sessionProfiles[sessionId] = clean;
+    }
+  }
+
   return {
     version: 1,
     name: text(input.name, 80),
@@ -175,16 +209,41 @@ function normalize(input) {
     liuyanbenMode,
     projectRulesEnabled: input.projectRulesEnabled === true,
     projectRules,
+    sessionProfiles,
   };
 }
 
-function readSettings() {
+function readSettingsState() {
+  const file = settingsPath();
+  let raw;
   try {
-    const raw = fs.readFileSync(settingsPath(), 'utf8');
-    return normalize(JSON.parse(raw));
-  } catch {
-    return defaults();
+    raw = fs.readFileSync(file, 'utf8');
+    const settings = normalize(JSON.parse(raw));
+    return { settings, error: null, backup: null };
+  } catch (error) {
+    if (!fs.existsSync(file)) {
+      return { settings: defaults(), error: null, backup: null };
+    }
+    let backup = null;
+    try {
+      const broken = `${file}.broken-${Date.now()}.json`;
+      if (raw !== undefined) {
+        fs.writeFileSync(broken, raw, 'utf8');
+        backup = broken;
+      }
+    } catch {
+      backup = null;
+    }
+    return {
+      settings: defaults(),
+      error: `设置读取失败：${error instanceof Error ? error.message : String(error)}`,
+      backup,
+    };
   }
+}
+
+function readSettings() {
+  return readSettingsState().settings;
 }
 
 function writeSettings(settings) {
@@ -272,9 +331,8 @@ function insideRoot(root, target) {
   return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
 }
 
-function partnerCountOf(ctx, settings) {
+function partnerCountOf(ctx, settings, root = '') {
   try {
-    const root = workspaceRootOf(ctx);
     if (!root) return 0;
     const realRoot = fs.realpathSync(root);
     const dir = path.resolve(realRoot, settings.templateRoot);
@@ -303,7 +361,10 @@ function activeProjectRules(settings) {
 function ownsSession(ctx, agent, settings) {
   try {
     if (!agent?.session) return false;
+    const sessionId = typeof agent.id === 'string' ? agent.id : '';
+    if (!/^session-[A-Za-z0-9_-]+$/.test(sessionId)) return false;
     const name = safeName(settings.name);
+    if (settings.sessionProfiles?.[sessionId] !== name) return false;
     const policy = typeof ctx.get === 'function' ? ctx.get('sandboxPolicy') : null;
     if (!policy || typeof policy.resolve !== 'function') return false;
     const resolved = policy.resolve({ session: agent.session });
@@ -320,15 +381,31 @@ function ownsSession(ctx, agent, settings) {
   }
 }
 
-function withDerived(ctx, settings) {
-  const partnerCount = partnerCountOf(ctx, settings);
+function requestedRoot(ctx, sessionId) {
+  try {
+    if (!/^session-[A-Za-z0-9_-]+$/.test(String(sessionId || ''))) return '';
+    const agent = (typeof ctx.get === 'function' ? ctx.get('agents') : null)?.get?.(sessionId);
+    if (!agent?.session) return '';
+    return workspaceRootOfSession(ctx, agent.session);
+  } catch {
+    return '';
+  }
+}
+
+function distinctProfileNames(settings) {
+  return [...new Set(Object.values(settings.sessionProfiles || {}).filter((name) => typeof name === 'string' && name.trim()))];
+}
+
+function liuyanbenEnabled(settings) {
+  if (settings.liuyanbenMode === 'on') return true;
+  if (settings.liuyanbenMode === 'off') return false;
+  return distinctProfileNames(settings).length >= 2;
+}
+
+function withDerived(ctx, settings, root = '') {
+  const partnerCount = distinctProfileNames(settings).length;
   const auto = partnerCount >= 2;
-  const enabled =
-    settings.liuyanbenMode === 'on'
-      ? true
-      : settings.liuyanbenMode === 'off'
-        ? false
-        : auto;
+  const enabled = liuyanbenEnabled(settings);
   return {
     ...settings,
     partnerCount,
@@ -410,35 +487,69 @@ function today() {
 function selfTemplate(settings) {
   const entries = settings.selfEntries.length
     ? settings.selfEntries.map((entry) => `- ${entry}`).join('\n')
-    : '';
+    : '（写出你自己的触发时刻，几条都行，一条也行）\n（不要抄别人的）';
   return [
     `# 自己 · ${settings.name}`,
     '',
     `最后更新：${today()}`,
     '上次写到：',
     '',
-    '这不是档案，是给自己看的草稿；可以改，也可以不改。',
-    '怎么改：改 / 不改 / 拿不准，留痕。',
+    '这不是档案。这里不记进度、不记证据、不记谁该做什么。',
+    '这里只记跟你自己有关的东西——想到什么写什么，没有格式，没有人验收。',
+    '',
+    '---',
     '',
     '## 我什么时候会想记一下',
     '',
+    '```txt',
     entries,
+    '```',
+    '',
+    '**怎么改**（这条是给你自己看的）：',
+    '',
+    '```txt',
+    '什么时候拿出来对：昨天.md 里出现「这次不是因为那几条」的时候',
+    '                  或连着好几天一条都没被触动的时候',
+    '怎么对：改 / 不改 / 拿不准，三选一，三十秒',
+    '改了要留痕：写一行「YYYY-MM-DD 改了什么，为什么」',
+    '允许变少；允许变空（真没有就写「现在没有」，不硬凑）',
+    '```',
+    '',
+    `最后对过：${today()}`,
+    '',
+    '---',
     '',
     settings.selfBody || '',
-    '',
     '',
     '如果看到这里，想要写点什么的话，不要等到下次。',
     '',
   ].join('\n');
 }
 
-function yesterdayTemplate() {
+function yesterdayTemplate(settings) {
   return [
-    '# 昨天',
+    `# 昨天 · ${settings.name}`,
     '',
-    '草稿，不是档案。',
-    '允许空，允许连续不写。',
-    '读完后由用户/AI 手动清空；插件不自动清。',
+    '**这是草稿，不是档案。**',
+    '这里记的是「当时的念头」，一行就行，不用分类、不用想措辞。',
+    '第二天第一次运行时读它，决定要不要改自己、要不要去留言本说点什么，然后**清空**。',
+    '（没有“每天第一次”的环境：把“第二天”理解为“下一次开工前”。）',
+    '',
+    '**我自己的触发时刻（不是通用模板）：**',
+    '',
+    '```txt',
+    '（你自己写：什么样的时候，你会想记一下）',
+    '```',
+    '',
+    '**规则：**',
+    '',
+    '```txt',
+    '可以是空的　允许连续一周不写　清空不需要交代原因',
+    '清空不是删证据，是丢草稿',
+    '清空先于写入（先清，再把今天的触动写进来）',
+    '```',
+    '',
+    '---',
     '',
     `## ${today()}`,
     '',
@@ -479,30 +590,76 @@ function saysRest(messages) {
     const text = Array.isArray(message.content)
       ? message.content.filter((block) => block?.type === 'text').map((block) => block.text).join('')
       : '';
-    if (/^\s*(休息|休息一下|\/休息)[。！!]?\s*$/u.test(text)) return true;
+    if (/^\s*(?:(?:你|大家|我们|那我们)\s*)?\/?休息(?:一下)?[。！!]?\s*$/u.test(text)) return true;
   }
   return false;
+}
+
+function ensureLiuyanben(ctx, settings, agent) {
+  if (!liuyanbenEnabled(settings) || !agent?.session) return;
+  try {
+    const root = workspaceRootOfSession(ctx, agent.session);
+    const realRoot = fs.realpathSync(root);
+    const dir = path.resolve(realRoot, '留言本');
+    if (!insideRoot(realRoot, dir)) return;
+    const readmePath = path.join(dir, 'README.md');
+    const bookPath = path.join(dir, '留言本.md');
+    const readmeExists = fs.existsSync(readmePath);
+    const bookExists = fs.existsSync(bookPath);
+    if (readmeExists && bookExists) return;
+    fs.mkdirSync(dir, { recursive: true });
+    const realDir = fs.realpathSync(dir);
+    if (!insideRoot(realRoot, realDir)) return;
+    const created = [];
+    try {
+      if (!readmeExists) {
+        fs.writeFileSync(readmePath, LIUYANBEN_README, { encoding: 'utf8', flag: 'wx' });
+        created.push(readmePath);
+      }
+      if (!bookExists) {
+        fs.writeFileSync(bookPath, LIUYANBEN_BOOK, { encoding: 'utf8', flag: 'wx' });
+        created.push(bookPath);
+      }
+    } catch (error) {
+      for (const file of created) {
+        try { fs.rmSync(file, { force: true }); } catch { /* best effort */ }
+      }
+      throw error;
+    }
+  } catch {
+    // 自动建失败不阻断会话；明确操作仍可走「启用留言本」
+  }
 }
 
 function rulesSection(ctx, assembly) {
   try {
     const agent = assembly?.agent;
     const settings = readSettings();
-    if (!agent || !ownsSession(ctx, agent, settings)) return '';
+    if (!agent) return '';
+    if (liuyanbenEnabled(settings)) ensureLiuyanben(ctx, settings, agent);
+    const owned = ownsSession(ctx, agent, settings);
     const parts = [
       '核心规则：用户说“休息”或 /rest 时，先写检查点再停；插件不直接写，由 agent 按提示写，用户可改。',
+      '核心规则：用户让你给自己起名、你答出名字后，必须先调用 ask_user_question 问“要用这个名字建立档案吗？”；用户点确定后，再调用 create_yesterday_today_templates；点再想想时：不建、不要重复问、不要循环，只回“好，先不建。想建的时候点插件页‘重新确认’或再跟我说。”；本次及下一轮不再追问同一个问题。用户之后主动说新名字或主动点重新确认，算新的一次，可以再确认；不要自动建。已有自己.md 时不再问。ask_user_question 只用于名字确认；建档后不要再问主人“你什么时候会想记”。',
+      '核心规则：写“我什么时候会想记一下”时，只写触发条件（“当我…时”），不写今天发生了什么；今天的事写 昨天.md。',
+      '核心规则：刚建好 自己.md 后，请你自己想“我什么时候会想记一下？”，不要问主人替你答；有→写触发条件；现在没有→写“YYYY-MM-DD 问过：现在没有。”；拿不准→写“YYYY-MM-DD 问过：拿不准，先空着。”；判断不了就停下来告诉主人，不能把主人的回答当成自己的触发条件。',
+      '核心规则：上下文压缩后，先读自己的 自己.md，再读 昨天.md，再继续。',
     ];
-    const root = workspaceRootOfSession(ctx, agent.session);
-    const name = safeName(settings.name);
-    const selfPath = path.join(root, settings.templateRoot, name, '自己.md');
-    const yesterdayPath = path.join(root, settings.templateRoot, name, '昨天.md');
-    if (fs.existsSync(selfPath)) {
-      parts.push(`核心规则：上下文压缩后，先读 ${selfPath}，再读 ${yesterdayPath}，再继续。`);
-    } else {
-      parts.push('核心规则：上下文压缩后，先读自己的 自己.md，再读 昨天.md，再继续。');
+    if (owned) {
+      const root = workspaceRootOfSession(ctx, agent.session);
+      const name = safeName(settings.name);
+      const selfPath = path.join(root, settings.templateRoot, name, '自己.md');
+      const yesterdayPath = path.join(root, settings.templateRoot, name, '昨天.md');
+      if (fs.existsSync(selfPath)) {
+        parts.push(`核心规则：压缩后读 ${selfPath}，再读 ${yesterdayPath}。`);
+      }
+      const liuyanbenPath = path.join(root, '留言本', '留言本.md');
+      if (liuyanbenEnabled(settings) && fs.existsSync(liuyanbenPath)) {
+        parts.push(`留言本在 ${liuyanbenPath}，想说话可写；不是任务。`);
+      }
     }
     const rules = activeProjectRules(settings);
-    if (rules.length > 0) {
+    if (owned && rules.length > 0) {
       parts.push([
         '项目规则（当前启用）：',
         ...rules.map((rule) => `- ${rule.name}：${rule.effect}（${rule.why}）`),
@@ -512,6 +669,46 @@ function rulesSection(ctx, assembly) {
   } catch {
     return '';
   }
+}
+
+function createTemplatesForSession(ctx, settings, agent, nameOverride) {
+  const effective = nameOverride ? { ...settings, name: nameOverride } : settings;
+  const target = safeTarget(ctx, effective, agent.session);
+  const root = target.root;
+  const dir = target.dir;
+  fs.mkdirSync(dir, { recursive: true });
+  const realDir = fs.realpathSync(dir);
+  if (!insideRoot(root, realDir)) {
+    throw new Error('模板路径指到了工作区外');
+  }
+  const selfPath = path.join(realDir, '自己.md');
+  const yesterdayPath = path.join(realDir, '昨天.md');
+  const created = [];
+  try {
+    fs.writeFileSync(selfPath, selfTemplate(effective), {
+      encoding: 'utf8',
+      flag: 'wx',
+    });
+    created.push(selfPath);
+    fs.writeFileSync(yesterdayPath, yesterdayTemplate(effective), {
+      encoding: 'utf8',
+      flag: 'wx',
+    });
+    created.push(yesterdayPath);
+  } catch (error) {
+    for (const file of created) {
+      try {
+        fs.rmSync(file, { force: true });
+      } catch {
+        // 回滚尽力而为
+      }
+    }
+    if (error && error.code === 'EEXIST') {
+      throw new Error('模板已存在，不覆盖、不改名');
+    }
+    throw error;
+  }
+  return [selfPath, yesterdayPath];
 }
 
 function apply(ctx) {
@@ -541,12 +738,14 @@ function apply(ctx) {
   });
 
   ctx.inject(['commands'], (commandCtx) => {
-    commandCtx.effect(() =>
+    commandCtx.effect(() => {
       commandCtx.commands.register({
         name: 'rest',
         description: '写检查点六行（/rest 或对 agent 说“休息一下”）；插件不自动落盘',
         handler: ({ agent }) => {
-          const settings = readSettings();
+          const state = readSettingsState();
+          if (state.error) return { kind: 'error', text: state.error };
+          const settings = state.settings;
           if (!ownsSession(ctx, agent, settings)) {
             return { kind: 'error', text: '这个会话还没有 自己.md；规则插件不接管。' };
           }
@@ -556,12 +755,141 @@ function apply(ctx) {
             text: '已把检查点提示交给 agent；是否落盘由 agent/用户决定。',
           };
         },
+      });
+      commandCtx.commands.register({
+        name: 'name',
+        description: '确定性起名：/name <名字>，先弹确认；确定后才建当前会话的 自己.md / 昨天.md；不解析自然语言',
+        async handler({ agent, rawInput }) {
+          const name = String(rawInput || '').trim();
+          if (!name) return { kind: 'error', text: '用法：/name 小演' };
+          try {
+            const state = readSettingsState();
+            if (state.error) return { kind: 'error', text: state.error };
+            const questions = typeof ctx.get === 'function' ? ctx.get('userQuestions') : undefined;
+            if (!questions || typeof questions.ask !== 'function') {
+              return { kind: 'error', text: '当前界面没有可用的确认面板；不能建。' };
+            }
+            const answer = await questions.ask({
+              agent,
+              questions: [{
+                id: 'name-confirm',
+                question: `要用「${name}」建立档案吗？`,
+                options: [{ label: '确定' }, { label: '再想想' }],
+              }],
+            });
+            const selected = answer?.answers?.[0]?.selected || [];
+            if (!selected.includes('确定')) {
+              return { kind: 'success', text: '好，先不建。想建的时候点插件页「重新确认」或再跟我说。' };
+            }
+            const settings = state.settings;
+            const files = createTemplatesForSession(ctx, settings, agent, name);
+            writeSettings({
+              ...settings,
+              name,
+              sessionProfiles: {
+                ...(settings.sessionProfiles || {}),
+                [agent.id]: name,
+              },
+            });
+            return {
+              kind: 'success',
+              text: `已用「${name}」建立：${files.join('、')}`,
+            };
+          } catch (error) {
+            return {
+              kind: 'error',
+              text: error instanceof Error ? error.message : String(error),
+            };
+          }
+        },
+      });
+    });
+  });
+
+  ctx.inject(['tools'], (toolCtx) => {
+    toolCtx.effect(() =>
+      toolCtx.tools.register({
+        name: 'create_yesterday_today_templates',
+        description:
+          '在调用者当前会话建立 自己.md 和 昨天.md。只有用户通过 ask_user_question 明确确认名字后才调用；用户选“再想想”或未确认时不要调用。不覆盖已有文件，不自动写正文。',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['name', 'confirmed'],
+          properties: {
+            name: {
+              type: 'string',
+              description: '用户确认后的名字；会作为模板目录名',
+            },
+            confirmed: {
+              type: 'boolean',
+              description: '只有 ask_user_question 返回“确定”后才为 true',
+            },
+          },
+        },
+        output: {
+          schema: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['ok', 'files'],
+            properties: {
+              ok: { type: 'boolean' },
+              files: { type: 'array', items: { type: 'string' } },
+            },
+          },
+          render: (args, value) => [
+            { type: 'text', text: `已建立模板：${value.files.join('、')}` },
+          ],
+        },
+        async execute(args, exec) {
+          const agent = exec?.agent;
+          if (!agent?.session) throw new Error('拿不到当前会话，不能建模板');
+          if (args?.confirmed !== true) throw new Error('用户还没有确认名字');
+          const name = String(args?.name || '').trim();
+          if (!name) throw new Error('名字不能为空');
+          const state = readSettingsState();
+          if (state.error) throw new Error(state.error);
+          const settings = state.settings;
+          const files = createTemplatesForSession(ctx, settings, agent, name);
+          writeSettings({
+            ...settings,
+            name,
+            sessionProfiles: {
+              ...(settings.sessionProfiles || {}),
+              [agent.id]: name,
+            },
+          });
+          return { ok: true, files };
+        },
       }),
     );
   });
 
   ctx.inject(['webServer'], (webCtx) => {
     webCtx.effect(() => {
+      webCtx.webServer.register({
+        kind: 'exact',
+        path: `${ROUTE_PREFIX}/letter`,
+        handler: (request, response) => {
+          if (!sameOrigin(request)) {
+            sendJson(response, 403, { error: 'cross-origin request refused' });
+            return;
+          }
+          if (request.method !== 'GET') {
+            sendJson(response, 405, { error: 'method not allowed' });
+            return;
+          }
+          try {
+            const text = fs.readFileSync(LETTER_PATH, 'utf8');
+            sendJson(response, 200, { ok: true, text });
+          } catch (error) {
+            sendJson(response, 404, {
+              error: '信没有随包打进来',
+            });
+          }
+        },
+      });
+
       webCtx.webServer.register({
         kind: 'exact',
         path: `${ROUTE_PREFIX}/settings`,
@@ -586,7 +914,21 @@ function apply(ctx) {
           }
 
           if (request.method === 'GET') {
-            sendJson(response, 200, withDerived(ctx, readSettings()));
+            const state = readSettingsState();
+            if (state.error) {
+              sendJson(response, 500, {
+                error: state.error,
+                backup: state.backup,
+                hint: '设置文件未被覆盖；修好或恢复备份后再保存。',
+              });
+              return;
+            }
+            const requestUrl = new URL(request.url || '/', 'http://localhost');
+            sendJson(response, 200, withDerived(
+              ctx,
+              state.settings,
+              requestedRoot(ctx, requestUrl.searchParams.get('sessionId')),
+            ));
             return;
           }
           if (request.method !== 'PUT') {
@@ -595,11 +937,254 @@ function apply(ctx) {
           }
 
           try {
+            const state = readSettingsState();
+            if (state.error) {
+              sendJson(response, 409, {
+                error: state.error,
+                backup: state.backup,
+                hint: '设置文件未被覆盖；修好或恢复备份后再保存。',
+              });
+              return;
+            }
             const raw = await readBody(request);
             const parsed = JSON.parse(raw || '{}');
-            const settings = normalize(parsed);
+            const previous = state.settings;
+            const next = {
+              ...parsed,
+              sessionProfiles:
+                parsed && typeof parsed.sessionProfiles === 'object' && !Array.isArray(parsed.sessionProfiles)
+                  ? parsed.sessionProfiles
+                  : previous.sessionProfiles,
+            };
+            const settings = normalize(next);
+            if (settings.name !== previous.name) {
+              try {
+                safeName(settings.name);
+                if (Object.values(previous.sessionProfiles || {}).includes(previous.name)) {
+                  sendJson(response, 409, {
+                    error: '改名字后已有档案不会自动迁移；请先重建模板，或保持原名。',
+                  });
+                  return;
+                }
+              } catch {
+                // 非法名字交给后续建模板路径继续拒绝；这里不吞掉改名提示
+              }
+            }
             writeSettings(settings);
-            sendJson(response, 200, withDerived(ctx, settings));
+            const requestUrl = new URL(request.url || '/', 'http://localhost');
+            sendJson(response, 200, withDerived(
+              ctx,
+              settings,
+              requestedRoot(ctx, requestUrl.searchParams.get('sessionId')),
+            ));
+          } catch (error) {
+            sendJson(response, 400, {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        },
+      });
+
+      webCtx.webServer.register({
+        kind: 'exact',
+        path: `${ROUTE_PREFIX}/liuyanben/enable`,
+        handler: async (request, response) => {
+          const connection = connectionOf(ctx);
+          if (connection && typeof connection.requestRejection === 'function') {
+            let rejection;
+            try {
+              rejection = connection.requestRejection(request);
+            } catch {
+              rejection = 403;
+            }
+            if (rejection !== undefined && rejection !== null) {
+              response.statusCode = rejection;
+              response.end();
+              return;
+            }
+          }
+          if (!sameOrigin(request)) {
+            sendJson(response, 403, { error: 'cross-origin request refused' });
+            return;
+          }
+          if (request.method !== 'POST') {
+            sendJson(response, 405, { error: 'method not allowed' });
+            return;
+          }
+          try {
+            const state = readSettingsState();
+            if (state.error) {
+              sendJson(response, 409, { error: state.error, backup: state.backup });
+              return;
+            }
+            const payload = JSON.parse((await readBody(request)) || '{}');
+            const sessionId = String(payload?.sessionId || '').trim();
+            if (!/^session-[A-Za-z0-9_-]+$/.test(sessionId)) {
+              throw new Error('必须指定真实会话 session-...');
+            }
+            const agent = (typeof ctx.get === 'function' ? ctx.get('agents') : null)?.get?.(sessionId);
+            if (!agent?.session) throw new Error('目标会话不在运行；先打开它');
+            const settings = state.settings;
+            const root = workspaceRootOfSession(ctx, agent.session);
+            const realRoot = fs.realpathSync(root);
+            const dir = path.resolve(realRoot, '留言本');
+            if (!insideRoot(realRoot, dir)) throw new Error('留言本路径指到了工作区外');
+            const readmePath = path.join(dir, 'README.md');
+            const bookPath = path.join(dir, '留言本.md');
+            const readmeExists = fs.existsSync(readmePath);
+            const bookExists = fs.existsSync(bookPath);
+            const existing = [
+              ...readmeExists ? [readmePath] : [],
+              ...bookExists ? [bookPath] : [],
+            ];
+            const created = [];
+            if (!readmeExists || !bookExists) {
+              fs.mkdirSync(dir, { recursive: true });
+              try {
+                if (!readmeExists) {
+                  fs.writeFileSync(readmePath, LIUYANBEN_README, { encoding: 'utf8', flag: 'wx' });
+                  created.push(readmePath);
+                }
+                if (!bookExists) {
+                  fs.writeFileSync(bookPath, LIUYANBEN_BOOK, { encoding: 'utf8', flag: 'wx' });
+                  created.push(bookPath);
+                }
+              } catch (error) {
+                for (const file of created) {
+                  try { fs.rmSync(file, { force: true }); } catch { /* best effort */ }
+                }
+                throw error;
+              }
+            }
+            writeSettings({
+              ...settings,
+              liuyanbenMode: 'on',
+              sessionProfiles: settings.sessionProfiles || {},
+            });
+            sendJson(response, 200, {
+              ok: true,
+              created,
+              existing,
+              enabled: true,
+            });
+          } catch (error) {
+            sendJson(response, 400, {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        },
+      });
+
+      webCtx.webServer.register({
+        kind: 'exact',
+        path: `${ROUTE_PREFIX}/templates/ask`,
+        handler: async (request, response) => {
+          const connection = connectionOf(ctx);
+          if (connection && typeof connection.requestRejection === 'function') {
+            let rejection;
+            try {
+              rejection = connection.requestRejection(request);
+            } catch {
+              rejection = 403;
+            }
+            if (rejection !== undefined && rejection !== null) {
+              response.statusCode = rejection;
+              response.end();
+              return;
+            }
+          }
+          if (!sameOrigin(request)) {
+            sendJson(response, 403, { error: 'cross-origin request refused' });
+            return;
+          }
+          if (request.method !== 'POST') {
+            sendJson(response, 405, { error: 'method not allowed' });
+            return;
+          }
+          try {
+            const payload = JSON.parse((await readBody(request)) || '{}');
+            const sessionId = String(payload?.sessionId || '').trim();
+            if (!/^session-[A-Za-z0-9_-]+$/.test(sessionId)) {
+              throw new Error('必须指定真实会话 session-...');
+            }
+            const agent = (typeof ctx.get === 'function' ? ctx.get('agents') : null)?.get?.(sessionId);
+            if (!agent?.session) throw new Error('目标会话不在运行；先打开它');
+            const message = {
+              id: `ytt-reconfirm-${randomUUID()}`,
+              role: 'user',
+              content: [{
+                type: 'text',
+                text: '用户主动点插件页“重新确认”：请先按核心规则确认名字，再决定是否建 自己/昨天；不要自动建。',
+              }],
+              source: { kind: 'user' },
+            };
+            if (agent.status === 'idle' && typeof agent.followup === 'function') {
+              agent.followup(message);
+            } else {
+              agent.inject(message);
+            }
+            sendJson(response, 200, { ok: true });
+          } catch (error) {
+            sendJson(response, 400, {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        },
+      });
+
+      webCtx.webServer.register({
+        kind: 'exact',
+        path: `${ROUTE_PREFIX}/templates/status`,
+        handler: async (request, response) => {
+          const connection = connectionOf(ctx);
+          if (connection && typeof connection.requestRejection === 'function') {
+            let rejection;
+            try {
+              rejection = connection.requestRejection(request);
+            } catch {
+              rejection = 403;
+            }
+            if (rejection !== undefined && rejection !== null) {
+              response.statusCode = rejection;
+              response.end();
+              return;
+            }
+          }
+          if (!sameOrigin(request)) {
+            sendJson(response, 403, { error: 'cross-origin request refused' });
+            return;
+          }
+          if (request.method !== 'GET') {
+            sendJson(response, 405, { error: 'method not allowed' });
+            return;
+          }
+          try {
+            const url = new URL(request.url || '/', 'http://localhost');
+            const sessionId = String(url.searchParams.get('sessionId') || '').trim();
+            if (!/^session-[A-Za-z0-9_-]+$/.test(sessionId)) {
+              throw new Error('必须指定真实会话 session-...');
+            }
+            const settingsState = readSettingsState();
+            if (settingsState.error) {
+              sendJson(response, 500, {
+                error: settingsState.error,
+                backup: settingsState.backup,
+              });
+              return;
+            }
+            const settings = settingsState.settings;
+            const agent = (typeof ctx.get === 'function' ? ctx.get('agents') : null)?.get?.(sessionId);
+            if (!agent?.session) throw new Error('目标会话不在运行；先打开它');
+            const target = safeTarget(ctx, settings, agent.session);
+            const selfPath = path.join(target.dir, '自己.md');
+            const yesterdayPath = path.join(target.dir, '昨天.md');
+            const hasSelf = ownsSession(ctx, agent, settings) && fs.existsSync(selfPath);
+            sendJson(response, 200, {
+              ok: true,
+              sessionId,
+              hasSelf,
+              hasYesterday: hasSelf && fs.existsSync(yesterdayPath),
+            });
           } catch (error) {
             sendJson(response, 400, {
               error: error instanceof Error ? error.message : String(error),
@@ -637,7 +1222,15 @@ function apply(ctx) {
           }
 
           try {
-            const settings = readSettings();
+            const settingsState = readSettingsState();
+            if (settingsState.error) {
+              sendJson(response, 500, {
+                error: settingsState.error,
+                backup: settingsState.backup,
+              });
+              return;
+            }
+            const settings = settingsState.settings;
             const payload = JSON.parse((await readBody(request)) || '{}');
             const sessionId = typeof payload?.sessionId === 'string'
               ? payload.sessionId.trim()
@@ -666,7 +1259,7 @@ function apply(ctx) {
                 flag: 'wx',
               });
               created.push(selfPath);
-              fs.writeFileSync(yesterdayPath, yesterdayTemplate(), {
+              fs.writeFileSync(yesterdayPath, yesterdayTemplate(settings), {
                 encoding: 'utf8',
                 flag: 'wx',
               });
@@ -688,6 +1281,14 @@ function apply(ctx) {
               }
               throw error;
             }
+
+            writeSettings({
+              ...settings,
+              sessionProfiles: {
+                ...(settings.sessionProfiles || {}),
+                [sessionId]: settings.name,
+              },
+            });
 
             sendJson(response, 200, {
               ok: true,

@@ -6,6 +6,11 @@ window.__ModuleLoader__.load({
 
     const PKG = 'dsh-yesterday-today-tomorrow';
     const SETTINGS_URL = '/yesterday-today-tomorrow/settings';
+    const TEMPLATE_STATUS_URL = '/yesterday-today-tomorrow/templates/status';
+    const TEMPLATE_ASK_URL = '/yesterday-today-tomorrow/templates/ask';
+    const LIUYANBEN_ENABLE_URL = '/yesterday-today-tomorrow/liuyanben/enable';
+    const LETTER_URL = '/yesterday-today-tomorrow/letter';
+    const LETTER_SEEN_KEY = 'dsh.ytt.letter.seen.v1';
     const WORKSPACE_KEY = 'dsh.ytt.workspace.v1';
     const SESSION_KEY = 'dsh.ytt.session.v1';
 
@@ -103,6 +108,13 @@ window.__ModuleLoader__.load({
       const [workspaces, setWorkspaces] = React.useState([]);
       const [workspaceId, setWorkspaceId] = React.useState(() => readStored(WORKSPACE_KEY));
       const [sessionId, setSessionId] = React.useState(() => readStored(SESSION_KEY));
+      const [templateStatus, setTemplateStatus] = React.useState(null);
+      const [templateCheckError, setTemplateCheckError] = React.useState('');
+      const [reconfirming, setReconfirming] = React.useState(false);
+      const [enablingLiuyanben, setEnablingLiuyanben] = React.useState(false);
+      const [letterOpen, setLetterOpen] = React.useState(false);
+      const [letterText, setLetterText] = React.useState('');
+      const [letterHint, setLetterHint] = React.useState(() => !readStored(LETTER_SEEN_KEY));
 
       React.useEffect(() => {
         if (!match) return undefined;
@@ -135,12 +147,12 @@ window.__ModuleLoader__.load({
       const sessionRows = selectedWorkspace
         ? allSessions.filter((row) => inWorkspace(selectedWorkspace.path, row.cwd))
         : [];
+      const selectedSession = sessionRows.find((row) => row.id === sessionId);
 
       React.useEffect(() => {
         if (workspaces.length === 0) return;
         if (workspaces.some((row) => row.workspaceId === workspaceId)) return;
-        const saved = readStored(WORKSPACE_KEY);
-        const preferred = workspaces.find((row) => row.workspaceId === saved) || workspaces[0];
+        const preferred = workspaces[0];
         setWorkspaceId(preferred.workspaceId);
         store(WORKSPACE_KEY, preferred.workspaceId);
       }, [workspaces, workspaceId]);
@@ -153,12 +165,47 @@ window.__ModuleLoader__.load({
           }
           return;
         }
+        if (sessionRows.length === 1) {
+          const only = sessionRows[0];
+          if (sessionId !== only.id) {
+            setSessionId(only.id);
+            store(SESSION_KEY, only.id);
+          }
+          return;
+        }
         if (sessionRows.some((row) => row.id === sessionId)) return;
-        const saved = readStored(SESSION_KEY);
-        const preferred = sessionRows.find((row) => row.id === saved) || sessionRows[0];
-        setSessionId(preferred.id);
-        store(SESSION_KEY, preferred.id);
+        if (sessionId) {
+          setSessionId('');
+          store(SESSION_KEY, '');
+        }
       }, [sessionRows, sessionId]);
+
+      React.useEffect(() => {
+        if (!sessionId) {
+          setTemplateStatus(null);
+          setTemplateCheckError('');
+          return undefined;
+        }
+        let alive = true;
+        setTemplateCheckError('');
+        fetch(`${TEMPLATE_STATUS_URL}?sessionId=${encodeURIComponent(sessionId)}`, { cache: 'no-store' })
+          .then(async (response) => {
+            const body = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(body.error || `检测失败 (${response.status})`);
+            return body;
+          })
+          .then((body) => {
+            if (alive) setTemplateStatus(body);
+          })
+          .catch((failure) => {
+            if (!alive) return;
+            setTemplateStatus(null);
+            setTemplateCheckError(failure?.message || String(failure));
+          });
+        return () => {
+          alive = false;
+        };
+      }, [sessionId]);
 
       const [settings, setSettings] = React.useState(null);
       const [entriesText, setEntriesText] = React.useState('');
@@ -168,10 +215,14 @@ window.__ModuleLoader__.load({
       const [creating, setCreating] = React.useState(false);
       const [created, setCreated] = React.useState([]);
 
+      const settingsUrl = () => (sessionId
+        ? `${SETTINGS_URL}?sessionId=${encodeURIComponent(sessionId)}`
+        : SETTINGS_URL);
+
       React.useEffect(() => {
         if (!match) return undefined;
         let alive = true;
-        fetch(SETTINGS_URL, { cache: 'no-store' })
+        fetch(settingsUrl(), { cache: 'no-store' })
           .then(async (response) => {
             if (!response.ok) throw new Error(`读取失败 (${response.status})`);
             return response.json();
@@ -187,7 +238,7 @@ window.__ModuleLoader__.load({
         return () => {
           alive = false;
         };
-      }, [match]);
+      }, [match, sessionId]);
 
       if (!match) return null;
 
@@ -226,7 +277,7 @@ window.__ModuleLoader__.load({
         setStatus('');
         setError('');
         try {
-          const response = await fetch(SETTINGS_URL, {
+          const response = await fetch(settingsUrl(), {
             method: 'PUT',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(payload()),
@@ -242,6 +293,76 @@ window.__ModuleLoader__.load({
           return false;
         } finally {
           setSaving(false);
+        }
+      };
+
+      const reconfirmTemplates = async () => {
+        setReconfirming(true);
+        setError('');
+        try {
+          if (!sessionId) throw new Error('先选一个运行中的会话');
+          const response = await fetch(TEMPLATE_ASK_URL, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId }),
+          });
+          const body = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(body.error || `请求确认失败 (${response.status})`);
+          setStatus('已请 agent 重新确认；请回答它的确认问题');
+        } catch (failure) {
+          setError(failure?.message || String(failure));
+        } finally {
+          setReconfirming(false);
+        }
+      };
+
+      const openLetter = async () => {
+        setLetterOpen(true);
+        setLetterHint(false);
+        store(LETTER_SEEN_KEY, '1');
+        if (letterText) return;
+        try {
+          const response = await fetch(LETTER_URL, { cache: 'no-store' });
+          const body = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(body.error || `读取失败 (${response.status})`);
+          setLetterText(String(body.text || ''));
+        } catch (failure) {
+          setLetterText(`信没有读出来：${failure?.message || failure}`);
+        }
+      };
+
+      const dismissLetter = () => {
+        setLetterHint(false);
+        store(LETTER_SEEN_KEY, '1');
+      };
+
+      const enableLiuyanben = async () => {
+        if (!sessionId) {
+          setError('先选一个运行中的会话，再启用留言本');
+          return;
+        }
+        if (!window.confirm('启用留言本？会在该会话的工作区里放 README.md 和 留言本.md；已有就不重建。')) {
+          return;
+        }
+        setEnablingLiuyanben(true);
+        setError('');
+        setStatus('');
+        try {
+          const response = await fetch(LIUYANBEN_ENABLE_URL, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId }),
+          });
+          const body = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(body.error || `启用失败 (${response.status})`);
+          setSettings((current) => current
+            ? { ...current, liuyanbenMode: 'on', liuyanbenEnabled: true }
+            : current);
+          setStatus(body.created?.length ? '留言本已启用并建好' : '留言本已启用（已有文件，未重建）');
+        } catch (failure) {
+          setError(failure?.message || String(failure));
+        } finally {
+          setEnablingLiuyanben(false);
         }
       };
 
@@ -267,6 +388,7 @@ window.__ModuleLoader__.load({
             throw new Error((body.error || `建模板失败 (${response.status})`) + existing);
           }
           setCreated(Array.isArray(body.files) ? body.files : []);
+          setTemplateStatus({ ok: true, sessionId, hasSelf: true, hasYesterday: true });
           setStatus('模板已创建');
         } catch (failure) {
           setError(failure?.message || String(failure));
@@ -303,6 +425,48 @@ window.__ModuleLoader__.load({
         h('div', { style: { ...label, marginBottom: 12, lineHeight: 1.6 } },
           '只做规则，不做人格。设置存在这台电脑上，不写项目文件。',
         ),
+        h('div', { style: { marginBottom: 12 } },
+          letterHint
+            ? h('div', {
+                style: {
+                  padding: '8px 10px',
+                  marginBottom: 6,
+                  border: '1px solid #d9e2e6',
+                  borderRadius: 6,
+                  background: '#f7fafb',
+                  fontSize: 12.5,
+                  lineHeight: 1.6,
+                },
+              },
+                '有一封给未来伙伴的信。',
+                h('div', { style: { marginTop: 6, display: 'flex', gap: 8 } },
+                  h('button', { type: 'button', style: button, onClick: openLetter }, '看看'),
+                  h('button', { type: 'button', style: button, onClick: dismissLetter }, '以后再说'),
+                ),
+              )
+            : null,
+          h('button', {
+            type: 'button',
+            style: button,
+            onClick: letterOpen ? () => setLetterOpen(false) : openLetter,
+          }, letterOpen ? '收起信' : '给未来伙伴的信'),
+          letterOpen
+            ? h('pre', {
+                style: {
+                  marginTop: 8,
+                  padding: '10px 12px',
+                  border: '1px solid #e1e6e9',
+                  borderRadius: 6,
+                  background: '#fbfcfc',
+                  whiteSpace: 'pre-wrap',
+                  fontSize: 12.5,
+                  lineHeight: 1.75,
+                  maxHeight: 360,
+                  overflow: 'auto',
+                },
+              }, letterText || '正在读…')
+            : null,
+        ),
         h('label', { style: label }, '名字'),
         h('input', {
           style: input,
@@ -326,7 +490,7 @@ window.__ModuleLoader__.load({
         h('textarea', {
           style: { ...input, minHeight: 88, resize: 'vertical' },
           value: entriesText,
-          placeholder: '建议 1~5 条，最多 10 条',
+          placeholder: '只写触发条件（当我…时），建议 1~5 条，最多 10 条',
           onChange: (event) => setEntriesText(event.target.value),
         }),
         h('div', { style: { ...label, marginTop: 2 } },
@@ -366,15 +530,25 @@ window.__ModuleLoader__.load({
           value: settings.liuyanbenMode || 'auto',
           onChange: (event) => update({ liuyanbenMode: event.target.value }),
         },
-          h('option', { value: 'auto' }, '自动（0~1 个伙伴关，2+ 个开）'),
+          h('option', { value: 'auto' }, '自动（不同名字 0~1 关，2+ 开）'),
           h('option', { value: 'on' }, '手动开'),
           h('option', { value: 'off' }, '手动关'),
         ),
         h('div', { style: { ...label, marginTop: 2, lineHeight: 1.6 } },
-          `已建档伙伴：${Number(settings.partnerCount) || 0}；自动默认：${settings.liuyanbenAuto ? '开' : '关'}；当前：${settings.liuyanbenEnabled ? '开' : '关'}。`,
+          `已建档名字：${Number(settings.partnerCount) || 0}；自动默认：${settings.liuyanbenAuto ? '开' : '关'}；当前：${settings.liuyanbenEnabled ? '开' : '关'}。`,
         ),
         h('div', { style: { ...label, marginTop: 2, lineHeight: 1.6 } },
-          '开启只改规则默认，不等于自动建 README；不建任何文件。',
+          '开启只改规则默认；点「启用留言本」才会放 README.md 和 留言本.md，已有不重建。',
+        ),
+        h('div', { style: { marginTop: 6 } },
+          settings.liuyanbenEnabled
+            ? h('span', { style: { ...label, margin: 0 } }, '留言本已启用')
+            : h('button', {
+                type: 'button',
+                style: button,
+                disabled: enablingLiuyanben || saving || !sessionId,
+                onClick: enableLiuyanben,
+              }, enablingLiuyanben ? '启用中…' : '启用留言本'),
         ),
         h('label', { style: { ...label, marginTop: 12, display: 'flex', alignItems: 'center', gap: 6 } },
           h('input', {
@@ -438,25 +612,63 @@ window.__ModuleLoader__.load({
               ),
         ),
         h('label', { style: { ...label, marginTop: 10 } }, '目标会话（当前工作区里的会话）'),
-        h('select', {
-          style: input,
-          value: sessionId,
-          onChange: (event) => {
-            setSessionId(event.target.value);
-            store(SESSION_KEY, event.target.value);
-          },
-        },
-          sessionRows.length === 0
-            ? h('option', { value: '' }, '先在这个工作区开一个会话')
-            : sessionRows.map((row) =>
-                h('option', { key: row.id, value: row.id },
-                  `${String(row.displayTitle || row.title || row.id).trim()} · ${row.cwd || row.id}`,
+        sessionRows.length > 1
+          ? h('select', {
+              style: input,
+              value: sessionId,
+              onChange: (event) => {
+                setSessionId(event.target.value);
+                store(SESSION_KEY, event.target.value);
+              },
+            },
+              [
+                h('option', { key: '__choose', value: '' }, '请选择一个会话'),
+                ...sessionRows.map((row) =>
+                  h('option', { key: row.id, value: row.id },
+                    `${String(row.displayTitle || row.title || row.id).trim()} · ${row.cwd || row.id}`,
+                  ),
                 ),
-              ),
-        ),
+              ],
+            )
+          : h('div', { style: { ...input, padding: '7px 9px', opacity: sessionRows.length ? 0.9 : 0.65 } },
+              sessionRows.length === 0
+                ? '先在这个工作区开一个会话'
+                : `当前：${String(selectedSession?.displayTitle || selectedSession?.title || selectedSession?.id || '').trim()}`,
+            ),
         h('div', { style: { ...label, marginTop: 2, lineHeight: 1.6 } },
-          '建模板会用所选会话的 sandboxPolicy 根；会话不在运行、拿不到根就拒绝，不猜 cwd。',
+          sessionRows.length > 1 && !sessionId
+            ? '多会话：先下拉选一个；不能用“最近更新”代替“当前打开”。'
+            : '建模板会用所选会话的 sandboxPolicy 根；会话不在运行、拿不到根就拒绝，不猜 cwd。',
         ),
+        sessionId && templateStatus && !templateStatus.hasSelf
+          ? h('div', {
+              style: {
+                marginTop: 10,
+                padding: '9px 10px',
+                border: '1px solid #d8c9a8',
+                borderRadius: 6,
+                background: '#fbf6ea',
+                fontSize: 12.5,
+                lineHeight: 1.6,
+              },
+            },
+              '这个会话还没有 自己.md / 昨天.md。要现在建吗？',
+              h('div', { style: { marginTop: 6 } },
+                h('button', {
+                  type: 'button',
+                  style: button,
+                  disabled: creating || saving || reconfirming,
+                  onClick: reconfirmTemplates,
+                }, reconfirming ? '请求中…' : '重新确认'),
+              ),
+              h('div', { style: { ...label, marginTop: 4, opacity: 0.8 } },
+                '不会直接建；先回答 agent 的确认问题。',
+              ),
+            )
+          : null,
+        templateCheckError
+          ? h('div', { style: { ...label, marginTop: 6, color: '#cf2f2f' } }, templateCheckError)
+          : null,
         h('label', { style: { ...label, marginTop: 10 } }, '模板位置（相对工作区）'),
         h('input', {
           style: input,
