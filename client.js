@@ -9,6 +9,7 @@ window.__ModuleLoader__.load({
     const TEMPLATE_STATUS_URL = '/yesterday-today-tomorrow/templates/status';
     const TEMPLATE_ASK_URL = '/yesterday-today-tomorrow/templates/ask';
     const LIUYANBEN_ENABLE_URL = '/yesterday-today-tomorrow/liuyanben/enable';
+    const COMPRESSED_URL = '/yesterday-today-tomorrow/compressed';
     const LETTER_URL = '/yesterday-today-tomorrow/letter';
     const LETTER_SEEN_KEY = 'dsh.ytt.letter.seen.v1';
     const WORKSPACE_KEY = 'dsh.ytt.workspace.v1';
@@ -112,6 +113,7 @@ window.__ModuleLoader__.load({
       const [templateCheckError, setTemplateCheckError] = React.useState('');
       const [reconfirming, setReconfirming] = React.useState(false);
       const [enablingLiuyanben, setEnablingLiuyanben] = React.useState(false);
+      const [recalling, setRecalling] = React.useState(false);
       const [letterOpen, setLetterOpen] = React.useState(false);
       const [letterText, setLetterText] = React.useState('');
       const [letterHint, setLetterHint] = React.useState(() => !readStored(LETTER_SEEN_KEY));
@@ -265,10 +267,8 @@ window.__ModuleLoader__.load({
           selfBody: settings.selfBody || '',
           checkpoint: settings.checkpoint,
           restPrompt: settings.restPrompt,
-          templateRoot: settings.templateRoot || '伙伴档案',
+          templateRoot: settings.templateRoot || '伙伴们',
           liuyanbenMode: settings.liuyanbenMode || 'auto',
-          projectRulesEnabled: settings.projectRulesEnabled === true,
-          projectRules: settings.projectRules || {},
         };
       };
 
@@ -366,6 +366,30 @@ window.__ModuleLoader__.load({
         }
       };
 
+      const recallCompressed = async () => {
+        if (!sessionId) {
+          setError('先选一个运行中的会话，再手动提示');
+          return;
+        }
+        setRecalling(true);
+        setError('');
+        setStatus('');
+        try {
+          const response = await fetch(COMPRESSED_URL, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId }),
+          });
+          const body = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(body.error || `提示失败 (${response.status})`);
+          setStatus('已把“可能被压缩”的 A34 回读提示交给 agent');
+        } catch (failure) {
+          setError(failure?.message || String(failure));
+        } finally {
+          setRecalling(false);
+        }
+      };
+
       const createTemplates = async () => {
         setCreating(true);
         setCreated([]);
@@ -401,23 +425,6 @@ window.__ModuleLoader__.load({
         ? settings.checkpoint
         : ['做到：', '定了：', '没定：', '下一步：', '等谁：', '哪里会坏 / 我从哪量的：'];
       const entryCount = entriesText.split(/\r?\n/).filter((entry) => entry.trim()).length;
-      const projectCatalog = Array.isArray(settings.projectRulesCatalog) ? settings.projectRulesCatalog : [];
-      const projectOn = settings.projectRulesEnabled === true;
-      const setProjectMaster = (checked) => update({ projectRulesEnabled: checked });
-      const restoreProjectDefaults = () => {
-        const projectRules = {};
-        for (const rule of projectCatalog) projectRules[rule.id] = true;
-        update({ projectRules });
-      };
-      const setProjectItem = (id, checked) => {
-        update({
-          projectRules: {
-            ...(settings.projectRules || {}),
-            [id]: checked,
-          },
-        });
-      };
-
       return h(
         'section',
         { style: card },
@@ -484,7 +491,7 @@ window.__ModuleLoader__.load({
           onChange: (event) => update({ why: event.target.value }),
         }),
         h('div', { style: { ...label, marginTop: 10, lineHeight: 1.6 } },
-          '核心（常驻，不可关）：上下文压缩后，先读 自己.md，再读 昨天.md，再继续。',
+          '核心（常驻，不可关）：压缩后先读 自己.md，再读 昨天.md 最近 3 天；满 3 天删那一天，删前问一句。',
         ),
         h('label', { style: { ...label, marginTop: 10 } }, '我什么时候会想记一下（每行一条）'),
         h('textarea', {
@@ -550,47 +557,6 @@ window.__ModuleLoader__.load({
                 onClick: enableLiuyanben,
               }, enablingLiuyanben ? '启用中…' : '启用留言本'),
         ),
-        h('label', { style: { ...label, marginTop: 12, display: 'flex', alignItems: 'center', gap: 6 } },
-          h('input', {
-            type: 'checkbox',
-            checked: projectOn,
-            onChange: (event) => setProjectMaster(event.target.checked),
-          }),
-          '项目规则（总开关）',
-        ),
-        h('div', { style: { ...label, marginTop: 2, lineHeight: 1.6 } },
-          projectOn
-            ? '开：只控制注不注入；逐项选择保留。'
-            : '关：不注入任何项目规则；逐项选择保留。',
-        ),
-        ...(projectOn
-          ? [h('button', {
-              key: 'project-restore',
-              type: 'button',
-              style: { ...button, marginTop: 6 },
-              onClick: restoreProjectDefaults,
-            }, '恢复默认（10 项全开）')]
-          : []),
-        ...(projectOn
-          ? projectCatalog.map((rule) =>
-              h('div', { key: `project-${rule.id}`, style: { marginTop: 8 } },
-                h('label', { style: { display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 12.5 } },
-                  h('input', {
-                    type: 'checkbox',
-                    checked: settings.projectRules?.[rule.id] !== false,
-                    onChange: (event) => setProjectItem(rule.id, event.target.checked),
-                  }),
-                  rule.name,
-                ),
-                h('div', { style: { ...label, margin: '2px 0 0 22px', lineHeight: 1.6 } },
-                  rule.effect,
-                ),
-                h('div', { style: { ...label, margin: '0 0 0 22px', lineHeight: 1.6, opacity: 0.8 } },
-                  rule.why,
-                ),
-              ),
-            )
-          : []),
         h('label', { style: { ...label, marginTop: 12 } }, '工作区'),
         h('select', {
           style: input,
@@ -672,19 +638,20 @@ window.__ModuleLoader__.load({
         h('label', { style: { ...label, marginTop: 10 } }, '模板位置（相对工作区）'),
         h('input', {
           style: input,
-          value: settings.templateRoot || '伙伴档案',
+          value: settings.templateRoot || '伙伴们',
           maxLength: 200,
-          placeholder: '伙伴档案',
+          placeholder: '伙伴们',
           onChange: (event) => update({ templateRoot: event.target.value }),
         }),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, marginTop: 12 } },
           h('button', { type: 'button', style: button, disabled: saving || creating, onClick: save }, saving ? '保存中…' : '保存'),
           h('button', { type: 'button', style: button, disabled: saving || creating || !sessionId, onClick: createTemplates }, creating ? '创建中…' : '建模板'),
+          h('button', { type: 'button', style: button, disabled: recalling || !sessionId, onClick: recallCompressed }, recalling ? '提示中…' : '回想一下（手动提示）'),
           status ? h('span', { style: { ...label, margin: 0 } }, status) : null,
           error ? h('span', { style: { ...label, margin: 0, color: '#cf2f2f' } }, error) : null,
         ),
         h('div', { style: { ...label, marginTop: 8, lineHeight: 1.6 } },
-          '「建模板」只建 自己.md 和 昨天.md；已存在会拒绝，不覆盖、不改名。检查点只作为提示，不建文件。',
+          '「建模板」只补缺的：自己.md / 昨天.md / 笔记本.md；已存在的不覆盖、不改名。检查点只作为提示，不建文件。',
         ),
         created.length
           ? h('div', { style: { ...label, marginTop: 8, lineHeight: 1.6 } },
@@ -693,7 +660,7 @@ window.__ModuleLoader__.load({
             )
           : null,
         h('div', { style: { ...label, marginTop: 10, lineHeight: 1.6 } },
-          '留言本和项目规则还在后面几步；这一步不碰其他文件。',
+          '留言本还在后面几步；这一步不碰其他文件。',
         ),
       );
     }

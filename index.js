@@ -21,69 +21,6 @@ const CHECKPOINT_DEFAULT = [
   '哪里会坏 / 我从哪量的：',
 ];
 
-const PROJECT_RULES = [
-  {
-    id: 'incident3',
-    name: '事故三行',
-    effect: '每条规则带“发生了什么 / 改了哪条 / 哪里还会坏”',
-    why: '不带事故，规则会被当格言照抄',
-  },
-  {
-    id: 'look-first',
-    name: '先看再问',
-    effect: '报空白前先查已有',
-    why: '“没找到”常被说成“没有”',
-  },
-  {
-    id: 'snapshot',
-    name: '没快照不覆盖',
-    effect: '改共用文件前先留快照',
-    why: '覆盖是默认动作，备份是额外动作',
-  },
-  {
-    id: 'cheap-image',
-    name: '图比真界面便宜',
-    effect: '纯视觉先出 A/B/C 静态图',
-    why: '改真界面五版，不如一张图',
-  },
-  {
-    id: 'empty-dir',
-    name: '空目录',
-    effect: '不提前建空壳',
-    why: '没有 = 还没做，空壳 = 看起来做了',
-  },
-  {
-    id: 'read-numbers',
-    name: '报数现读',
-    effect: '数字现读文件',
-    why: '凭记忆报数会错',
-  },
-  {
-    id: 'no-swallow',
-    name: '失败不吞',
-    effect: '失败要给原因',
-    why: '“点了没反应”比“为什么失败”更坏',
-  },
-  {
-    id: 'acceptance',
-    name: '验收≠定稿',
-    effect: '通过 ≠ 生效',
-    why: '签字才算',
-  },
-  {
-    id: 'single-truth',
-    name: '单一真相',
-    effect: '别在两处改同一个东西',
-    why: '两个副本会分叉',
-  },
-  {
-    id: 'visible-rules',
-    name: '规则可见性',
-    effect: '告诉新人规则在哪',
-    why: '新人会去翻文件，然后以为没有',
-  },
-];
-
 const LIUYANBEN_README = [
   '# 留言本',
   '',
@@ -104,10 +41,6 @@ const LIUYANBEN_BOOK = [
   '',
 ].join('\n');
 
-function projectRulesDefault() {
-  return Object.fromEntries(PROJECT_RULES.map((rule) => [rule.id, true]));
-}
-
 function defaults() {
   return {
     version: 1,
@@ -117,10 +50,8 @@ function defaults() {
     selfBody: '',
     checkpoint: [...CHECKPOINT_DEFAULT],
     restPrompt: '先写检查点，再停。不是新任务，不是马上继续。',
-    templateRoot: '伙伴档案',
+    templateRoot: '伙伴们',
     liuyanbenMode: 'auto',
-    projectRulesEnabled: false,
-    projectRules: projectRulesDefault(),
     sessionProfiles: {},
   };
 }
@@ -160,7 +91,7 @@ function normalize(input) {
 
   const restPrompt = text(input.restPrompt, 2000);
   const selfBody = text(input.selfBody, 20000);
-  const rawRoot = text(input.templateRoot, 200) || '伙伴档案';
+  const rawRoot = text(input.templateRoot, 200) || '伙伴们';
   if (path.isAbsolute(rawRoot)) throw new Error('模板位置必须是工作区内的相对路径');
   const templateRoot = path.normalize(rawRoot);
   if (
@@ -174,15 +105,6 @@ function normalize(input) {
   const liuyanbenMode = text(input.liuyanbenMode, 12) || 'auto';
   if (!['auto', 'on', 'off'].includes(liuyanbenMode)) {
     throw new Error('留言本设置只能是 auto/on/off');
-  }
-
-  const rawRules =
-    input.projectRules && typeof input.projectRules === 'object' && !Array.isArray(input.projectRules)
-      ? input.projectRules
-      : {};
-  const projectRules = {};
-  for (const rule of PROJECT_RULES) {
-    projectRules[rule.id] = rawRules[rule.id] !== false;
   }
 
   const rawProfiles =
@@ -207,8 +129,6 @@ function normalize(input) {
     restPrompt,
     templateRoot,
     liuyanbenMode,
-    projectRulesEnabled: input.projectRulesEnabled === true,
-    projectRules,
     sessionProfiles,
   };
 }
@@ -353,18 +273,13 @@ function partnerCountOf(ctx, settings, root = '') {
   }
 }
 
-function activeProjectRules(settings) {
-  if (settings.projectRulesEnabled !== true) return [];
-  return PROJECT_RULES.filter((rule) => settings.projectRules?.[rule.id] !== false);
-}
-
 function ownsSession(ctx, agent, settings) {
   try {
     if (!agent?.session) return false;
     const sessionId = typeof agent.id === 'string' ? agent.id : '';
     if (!/^session-[A-Za-z0-9_-]+$/.test(sessionId)) return false;
-    const name = safeName(settings.name);
-    if (settings.sessionProfiles?.[sessionId] !== name) return false;
+    const name = settings.sessionProfiles?.[sessionId];
+    if (typeof name !== 'string' || !name.trim()) return false;
     const policy = typeof ctx.get === 'function' ? ctx.get('sandboxPolicy') : null;
     if (!policy || typeof policy.resolve !== 'function') return false;
     const resolved = policy.resolve({ session: agent.session });
@@ -411,7 +326,6 @@ function withDerived(ctx, settings, root = '') {
     partnerCount,
     liuyanbenAuto: auto,
     liuyanbenEnabled: enabled,
-    projectRulesCatalog: PROJECT_RULES,
   };
 }
 
@@ -532,8 +446,9 @@ function yesterdayTemplate(settings) {
     '',
     '**这是草稿，不是档案。**',
     '这里记的是「当时的念头」，一行就行，不用分类、不用想措辞。',
-    '第二天第一次运行时读它，决定要不要改自己、要不要去留言本说点什么，然后**清空**。',
-    '（没有“每天第一次”的环境：把“第二天”理解为“下一次开工前”。）',
+    '每次开工读最近 3 天；某天满 3 天，删掉那一天（一次一天，不批量）。',
+    '删之前自己问自己一句「这条要不要进 自己」，答完就走：不写记录、不留痕（不问主人，不用等回复）。',
+    '三天是缓冲，不是档案。',
     '',
     '**我自己的触发时刻（不是通用模板）：**',
     '',
@@ -544,9 +459,9 @@ function yesterdayTemplate(settings) {
     '**规则：**',
     '',
     '```txt',
-    '可以是空的　允许连续一周不写　清空不需要交代原因',
-    '清空不是删证据，是丢草稿',
-    '清空先于写入（先清，再把今天的触动写进来）',
+    '可以是空的　允许连续几天不写　三天是缓冲，不是档案',
+    '满 3 天删那一天；一次一天，不批量',
+    '删之前自己问自己一句：这条要不要进自己；答完就走（不问主人）',
     '```',
     '',
     '---',
@@ -572,6 +487,18 @@ function checkpointMessage(settings) {
     role: 'user',
     content: [{ type: 'text', text: checkpointText(settings) }],
     source: { kind: 'user' },
+  };
+}
+
+function contextCompressedMessage() {
+  return {
+    id: `ytt-context-compressed-${randomUUID()}`,
+    role: 'user',
+    content: [{
+      type: 'text',
+      text: '上下文可能被压缩/清理/删减。\n按 A34 回读：检查点 → 当前状态 → 自己 → 昨天（最近 3 天）→ 留言本，再继续。',
+    }],
+    source: { kind: 'liangdeng' },
   };
 }
 
@@ -643,27 +570,23 @@ function rulesSection(ctx, assembly) {
       '核心规则：用户让你给自己起名、你答出名字后，必须先调用 ask_user_question 问“要用这个名字建立档案吗？”；用户点确定后，再调用 create_yesterday_today_templates；点再想想时：不建、不要重复问、不要循环，只回“好，先不建。想建的时候点插件页‘重新确认’或再跟我说。”；本次及下一轮不再追问同一个问题。用户之后主动说新名字或主动点重新确认，算新的一次，可以再确认；不要自动建。已有自己.md 时不再问。ask_user_question 只用于名字确认；建档后不要再问主人“你什么时候会想记”。',
       '核心规则：写“我什么时候会想记一下”时，只写触发条件（“当我…时”），不写今天发生了什么；今天的事写 昨天.md。',
       '核心规则：刚建好 自己.md 后，请你自己想“我什么时候会想记一下？”，不要问主人替你答；有→写触发条件；现在没有→写“YYYY-MM-DD 问过：现在没有。”；拿不准→写“YYYY-MM-DD 问过：拿不准，先空着。”；判断不了就停下来告诉主人，不能把主人的回答当成自己的触发条件。',
-      '核心规则：上下文压缩后，先读自己的 自己.md，再读 昨天.md，再继续。',
+      '核心规则：上下文压缩后，先读自己的 自己.md，再读 昨天.md 最近 3 天，再继续；某天满 3 天，删掉那一天（一次一天，不批量），删前自己问自己“这条要不要进自己”，答完就走：不写记录、不留痕（不问主人，不用等回复）。',
     ];
     if (owned) {
       const root = workspaceRootOfSession(ctx, agent.session);
-      const name = safeName(settings.name);
-      const selfPath = path.join(root, settings.templateRoot, name, '自己.md');
-      const yesterdayPath = path.join(root, settings.templateRoot, name, '昨天.md');
-      if (fs.existsSync(selfPath)) {
-        parts.push(`核心规则：压缩后读 ${selfPath}，再读 ${yesterdayPath}。`);
+      const name = settings.sessionProfiles?.[agent.id];
+      if (typeof name === 'string' && name.trim()) {
+        const safe = safeName(name);
+        const selfPath = path.join(root, settings.templateRoot, safe, '自己.md');
+        const yesterdayPath = path.join(root, settings.templateRoot, safe, '昨天.md');
+        if (fs.existsSync(selfPath)) {
+          parts.push(`核心规则：压缩后读 ${selfPath}，再读 ${yesterdayPath}。`);
+        }
       }
       const liuyanbenPath = path.join(root, '留言本', '留言本.md');
       if (liuyanbenEnabled(settings) && fs.existsSync(liuyanbenPath)) {
         parts.push(`留言本在 ${liuyanbenPath}，想说话可写；不是任务。`);
       }
-    }
-    const rules = activeProjectRules(settings);
-    if (owned && rules.length > 0) {
-      parts.push([
-        '项目规则（当前启用）：',
-        ...rules.map((rule) => `- ${rule.name}：${rule.effect}（${rule.why}）`),
-      ].join('\n'));
     }
     return parts.join('\n\n');
   } catch {
@@ -681,34 +604,46 @@ function createTemplatesForSession(ctx, settings, agent, nameOverride) {
   if (!insideRoot(root, realDir)) {
     throw new Error('模板路径指到了工作区外');
   }
-  const selfPath = path.join(realDir, '自己.md');
-  const yesterdayPath = path.join(realDir, '昨天.md');
+  const targets = [
+    { file: path.join(realDir, '自己.md'), text: selfTemplate(effective) },
+    { file: path.join(realDir, '昨天.md'), text: yesterdayTemplate(effective) },
+    { file: path.join(realDir, '笔记本.md'), text: notebookTemplate(effective) },
+  ];
   const created = [];
   try {
-    fs.writeFileSync(selfPath, selfTemplate(effective), {
-      encoding: 'utf8',
-      flag: 'wx',
-    });
-    created.push(selfPath);
-    fs.writeFileSync(yesterdayPath, yesterdayTemplate(effective), {
-      encoding: 'utf8',
-      flag: 'wx',
-    });
-    created.push(yesterdayPath);
+    for (const target of targets) {
+      if (fs.existsSync(target.file)) continue;
+      fs.writeFileSync(target.file, target.text, {
+        encoding: 'utf8',
+        flag: 'wx',
+      });
+      created.push(target.file);
+    }
   } catch (error) {
     for (const file of created) {
       try {
         fs.rmSync(file, { force: true });
       } catch {
-        // 回滚尽力而为
+        // 回滚本次新建，不动已有文件
       }
-    }
-    if (error && error.code === 'EEXIST') {
-      throw new Error('模板已存在，不覆盖、不改名');
     }
     throw error;
   }
-  return [selfPath, yesterdayPath];
+  return created;
+}
+
+function notebookTemplate(settings) {
+  return [
+    `# 笔记本 · ${settings.name}`,
+    '',
+    '## 我这边',
+    '',
+    '',
+    '',
+    '',
+    '## 随手记',
+    '',
+  ].join('\n');
 }
 
 function apply(ctx) {
@@ -725,6 +660,23 @@ function apply(ctx) {
       messages: [...decision.messages, checkpointMessage(settings)],
     };
   });
+
+  ctx.on('liangdeng/context-compressed', (payload) => {
+    try {
+      const sessionId = typeof payload?.sessionId === 'string'
+        ? payload.sessionId.trim()
+        : '';
+      if (!/^session-[A-Za-z0-9_-]+$/.test(sessionId)) return;
+      const agent = (typeof ctx.get === 'function' ? ctx.get('agents') : null)?.get?.(sessionId);
+      if (!agent) return;
+      const state = readSettingsState();
+      if (state.error) return;
+      if (!ownsSession(ctx, agent, state.settings)) return;
+      agent.inject(contextCompressedMessage());
+    } catch {
+      // 事件丢了不重放，也不阻断会话
+    }
+  }, { global: true });
 
   ctx.inject(['systemPrompt'], (promptCtx) => {
     promptCtx.effect(() =>
@@ -754,6 +706,46 @@ function apply(ctx) {
             kind: 'success',
             text: '已把检查点提示交给 agent；是否落盘由 agent/用户决定。',
           };
+        },
+      });
+      commandCtx.commands.register({
+        name: 'compressed',
+        description: '手动提示“上下文可能被压缩/清理/删减”，按 A34 回读；可带名字：/compressed 白描',
+        input: { hint: '名字（可选）' },
+        handler: ({ agent, rawInput }) => {
+          const state = readSettingsState();
+          if (state.error) return { kind: 'error', text: state.error };
+          const settings = state.settings;
+          const mapped = settings.sessionProfiles?.[agent.id];
+          let name = String(rawInput || '').trim() || (typeof mapped === 'string' ? mapped.trim() : '');
+          if (!name) {
+            return { kind: 'error', text: '请用 /compressed <你的名字>，例如：/compressed 白描' };
+          }
+          try {
+            const root = workspaceRootOfSession(ctx, agent.session);
+            const realRoot = fs.realpathSync(root);
+            name = safeName(name);
+            const marker = path.resolve(realRoot, settings.templateRoot, name, '自己.md');
+            if (!insideRoot(realRoot, marker) || !fs.existsSync(marker)) {
+              return { kind: 'error', text: `没找到 ${settings.templateRoot}/${name}/自己.md；不猜、不串人。` };
+            }
+            if (settings.sessionProfiles?.[agent.id] !== name) {
+              writeSettings({
+                ...settings,
+                sessionProfiles: {
+                  ...(settings.sessionProfiles || {}),
+                  [agent.id]: name,
+                },
+              });
+            }
+            agent.inject(contextCompressedMessage());
+            return {
+              kind: 'success',
+              text: `已把“可能被压缩”的 A34 回读提示交给 agent（${name}）。`,
+            };
+          } catch (error) {
+            return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
+          }
         },
       });
       commandCtx.commands.register({
@@ -811,7 +803,7 @@ function apply(ctx) {
       toolCtx.tools.register({
         name: 'create_yesterday_today_templates',
         description:
-          '在调用者当前会话建立 自己.md 和 昨天.md。只有用户通过 ask_user_question 明确确认名字后才调用；用户选“再想想”或未确认时不要调用。不覆盖已有文件，不自动写正文。',
+          '在调用者当前会话建立 自己.md、昨天.md 和 笔记本.md。只有用户通过 ask_user_question 明确确认名字后才调用；用户选“再想想”或未确认时不要调用。不覆盖已有文件，不自动写正文。',
         parameters: {
           type: 'object',
           additionalProperties: false,
@@ -885,6 +877,44 @@ function apply(ctx) {
           } catch (error) {
             sendJson(response, 404, {
               error: '信没有随包打进来',
+            });
+          }
+        },
+      });
+
+      webCtx.webServer.register({
+        kind: 'exact',
+        path: `${ROUTE_PREFIX}/compressed`,
+        handler: async (request, response) => {
+          if (!sameOrigin(request)) {
+            sendJson(response, 403, { error: 'cross-origin request refused' });
+            return;
+          }
+          if (request.method !== 'POST') {
+            sendJson(response, 405, { error: 'method not allowed' });
+            return;
+          }
+          try {
+            const payload = JSON.parse((await readBody(request)) || '{}');
+            const sessionId = String(payload?.sessionId || '').trim();
+            if (!/^session-[A-Za-z0-9_-]+$/.test(sessionId)) {
+              throw new Error('必须指定真实会话 session-...');
+            }
+            const state = readSettingsState();
+            if (state.error) {
+              sendJson(response, 409, { error: state.error, backup: state.backup });
+              return;
+            }
+            const agent = (typeof ctx.get === 'function' ? ctx.get('agents') : null)?.get?.(sessionId);
+            if (!agent) throw new Error('目标会话不在运行；先打开它');
+            if (!ownsSession(ctx, agent, state.settings)) {
+              throw new Error('这个会话还没有 自己.md；先建模板再用。');
+            }
+            agent.inject(contextCompressedMessage());
+            sendJson(response, 200, { ok: true });
+          } catch (error) {
+            sendJson(response, 400, {
+              error: error instanceof Error ? error.message : String(error),
             });
           }
         },
@@ -1250,34 +1280,28 @@ function apply(ctx) {
               throw new Error('模板路径指到了工作区外');
             }
 
-            const selfPath = path.join(realDir, '自己.md');
-            const yesterdayPath = path.join(realDir, '昨天.md');
+            const targets = [
+              { file: path.join(realDir, '自己.md'), text: selfTemplate(settings) },
+              { file: path.join(realDir, '昨天.md'), text: yesterdayTemplate(settings) },
+              { file: path.join(realDir, '笔记本.md'), text: notebookTemplate(settings) },
+            ];
             const created = [];
             try {
-              fs.writeFileSync(selfPath, selfTemplate(settings), {
-                encoding: 'utf8',
-                flag: 'wx',
-              });
-              created.push(selfPath);
-              fs.writeFileSync(yesterdayPath, yesterdayTemplate(settings), {
-                encoding: 'utf8',
-                flag: 'wx',
-              });
-              created.push(yesterdayPath);
+              for (const target of targets) {
+                if (fs.existsSync(target.file)) continue;
+                fs.writeFileSync(target.file, target.text, {
+                  encoding: 'utf8',
+                  flag: 'wx',
+                });
+                created.push(target.file);
+              }
             } catch (error) {
               for (const file of created) {
                 try {
                   fs.rmSync(file, { force: true });
                 } catch {
-                  // 回滚尽力而为
+                  // 回滚本次新建，不动已有文件
                 }
-              }
-              if (error && error.code === 'EEXIST') {
-                sendJson(response, 409, {
-                  error: '模板已存在，不覆盖、不改名',
-                  existing: [selfPath, yesterdayPath],
-                });
-                return;
               }
               throw error;
             }
@@ -1292,7 +1316,7 @@ function apply(ctx) {
 
             sendJson(response, 200, {
               ok: true,
-              files: [selfPath, yesterdayPath],
+              files: created,
             });
           } catch (error) {
             sendJson(response, 400, {
