@@ -490,15 +490,19 @@ function checkpointMessage(settings) {
   };
 }
 
-function contextCompressedMessage() {
+function contextCompressedMessage(sourceKind = 'yesterday-today-tomorrow') {
   return {
     id: `ytt-context-compressed-${randomUUID()}`,
     role: 'user',
     content: [{
       type: 'text',
-      text: '上下文可能被压缩/清理/删减。\n按 A34 回读：检查点 → 当前状态 → 自己 → 昨天（最近 3 天）→ 留言本，再继续。',
+      text: [
+        '上下文刚经过压缩（这是 DSH 的自动检查点，不是你自己写的 检查点 文件）。',
+        '先把手上这一轮做完；做完后，再回看检查点与自己的记录（按 A34），然后继续。',
+        '不用为了回看中断现在的工作。',
+      ].join('\n'),
     }],
-    source: { kind: 'liangdeng' },
+    source: { kind: sourceKind },
   };
 }
 
@@ -520,6 +524,110 @@ function saysRest(messages) {
     if (/^\s*(?:(?:你|大家|我们|那我们)\s*)?\/?休息(?:一下)?[。！!]?\s*$/u.test(text)) return true;
   }
   return false;
+}
+
+const COMPACTION_A = 'automatically generated checkpoint';
+const COMPACTION_B = 'condensing an earlier span of the conversation to free up context';
+const COMPACTION_SOURCE = 'compact-checkpoint';
+const COMPACTION_DEDUP_MS = 120000;
+const compactionNotices = new Map();
+const compactionSeeded = new Set();
+
+function messageTextOf(message) {
+  if (!message) return '';
+  if (typeof message.content === 'string') return message.content;
+  if (Array.isArray(message.content)) {
+    return message.content
+      .filter((block) => block?.type === 'text')
+      .map((block) => (typeof block.text === 'string' ? block.text : ''))
+      .join('');
+  }
+  return '';
+}
+
+function hashText(value) {
+  let hash = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = (hash * 31 + value.charCodeAt(index)) >>> 0;
+  }
+  return String(hash);
+}
+
+function findCompactionMessage(messages) {
+  let fallback = null;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message?.role !== 'user') continue;
+    const sourceKind = typeof message.source?.kind === 'string'
+      ? message.source.kind.toLowerCase()
+      : '';
+    const raw = messageTextOf(message);
+    if (!raw && sourceKind !== COMPACTION_SOURCE) continue;
+    if (sourceKind === COMPACTION_SOURCE) {
+      const id = typeof message.source?.compactionId === 'string'
+        ? message.source.compactionId.trim()
+        : '';
+      return { key: id || `source:${hashText(raw)}`, match: 'source' };
+    }
+    const lower = raw.toLowerCase();
+    if (fallback === null && lower.includes(COMPACTION_A) && lower.includes(COMPACTION_B)) {
+      const id = typeof message.source?.compactionId === 'string'
+        ? message.source.compactionId.trim()
+        : '';
+      fallback = { key: id || `text:${hashText(raw)}`, match: 'text' };
+    }
+  }
+  return fallback;
+}
+
+function compactionNoticeAllowed(sessionId, key) {
+  const last = compactionNotices.get(sessionId);
+  if (key) {
+    if (last?.key === key) return false;
+    if (last?.source === 'event' && Date.now() - last.at < COMPACTION_DEDUP_MS) return false;
+    return true;
+  }
+  if (last?.source === 'pre' || last?.source === 'seed') return false;
+  if (last?.source === 'event' && Date.now() - last.at < COMPACTION_DEDUP_MS) return false;
+  return true;
+}
+
+function markCompactionNotice(sessionId, key, source = 'pre') {
+  const last = compactionNotices.get(sessionId);
+  compactionNotices.set(sessionId, {
+    at: Date.now(),
+    key: key || last?.key || null,
+    source,
+  });
+}
+
+function seedCompactionHistory(sessionId, history) {
+  if (compactionSeeded.has(sessionId)) return;
+  compactionSeeded.add(sessionId);
+  if (compactionNotices.has(sessionId)) return;
+  const latest = findCompactionMessage(history);
+  if (latest) {
+    compactionNotices.set(sessionId, {
+      at: Date.now(),
+      key: latest.key,
+      source: 'seed',
+    });
+  }
+}
+
+function appendPreStepDebug(entry) {
+  try {
+    const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+    const dir = path.join(home, 'dsh-yesterday-today-tomorrow');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(
+      path.join(dir, 'context-pre-step.log'),
+      `${JSON.stringify({ time: new Date().toISOString(), ...entry })}\n`,
+      'utf8',
+    );
+  } catch {
+    // 诊断日志失败不阻断 pre-step
+  }
 }
 
 function ensureLiuyanben(ctx, settings, agent) {
@@ -653,11 +761,48 @@ function apply(ctx) {
 
     const settings = readSettings();
     if (!ownsSession(ctx, agent, settings)) return decision;
-    if (!saysRest(decision.messages)) return decision;
+    let messages = decision.messages;
+    let changed = false;
+
+    let history = [];
+    try {
+      if (typeof agent.session?.deriveMessages === 'function') {
+        history = agent.session.deriveMessages();
+      }
+    } catch {
+      history = [];
+    }
+    seedCompactionHistory(agent.id, history);
+    const compaction = findCompactionMessage([...history, ...messages]);
+    if (compaction) {
+      const allowed = compactionNoticeAllowed(agent.id, compaction.key);
+      appendPreStepDebug({
+        sessionId: agent.id,
+        historyLength: history.length,
+        decisionLength: messages.length,
+        compaction: compaction.match,
+        key: compaction.key,
+        allowed,
+      });
+      if (allowed) {
+        messages = [...messages, contextCompressedMessage()];
+        markCompactionNotice(agent.id, compaction.key);
+        changed = true;
+      } else {
+        markCompactionNotice(agent.id, compaction.key);
+      }
+    }
+
+    if (saysRest(decision.messages)) {
+      messages = [...messages, checkpointMessage(settings)];
+      changed = true;
+    }
+
+    if (!changed) return decision;
 
     return {
       ...decision,
-      messages: [...decision.messages, checkpointMessage(settings)],
+      messages,
     };
   });
 
@@ -672,7 +817,11 @@ function apply(ctx) {
       const state = readSettingsState();
       if (state.error) return;
       if (!ownsSession(ctx, agent, state.settings)) return;
-      agent.inject(contextCompressedMessage());
+      if (!compactionNoticeAllowed(sessionId, null)) {
+        return;
+      }
+      markCompactionNotice(sessionId, null, 'event');
+      agent.inject(contextCompressedMessage('liangdeng'));
     } catch {
       // 事件丢了不重放，也不阻断会话
     }

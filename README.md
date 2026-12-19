@@ -44,29 +44,42 @@ dsh plugin --profile <profile> add dsh-yesterday-today-tomorrow
 以下两条走 `systemPrompt.section`，压缩/摘要后仍在：
 
 1. 用户说“休息”或 `/rest` 时：先写检查点再停；插件不直接写，由 agent 按提示写，用户可改。
-2. 上下文压缩后：先读自己的 `自己.md`，再读 `昨天.md` 最近 3 天，再继续；某天满 3 天，删掉那一天（一次一天，不批量），删前自己问自己一句“要不要进自己”（不问主人，不用等回复），答完不记录。
+2. 上下文压缩后：先做完这一轮，再回看检查点与自己的记录；某天满 3 天，删掉那一天（一次一天，不批量），删前自己问自己一句“要不要进自己”（不问主人，不用等回复），答完不记录。
 
 **可以停用/卸载整个插件；但插件启用时，核心两条不能单独关。**
 
 自己/昨天的**内容**仍读文件，不塞 system prompt。
 
-## 上下文减少事件（来自亮灯）
+## 上下文压缩
 
-监听 Cordis 事件：
-
-```txt
-liangdeng/context-compressed
-{ sessionId, eventId, fromPct, toPct }
-```
-
-收到后对 live agent 调 `agent.inject`，注入：
+优先在 `agent/pre-step` 里识别 DSH 压缩后的 user message；真实压缩消息在 `agent.session.deriveMessages()` 的历史里，不一定在 `decision.messages`，所以两处都扫：
 
 ```txt
-上下文可能被压缩/清理/删减。
-按 A34 回读：检查点 → 当前状态 → 自己 → 昨天（最近 3 天）→ 留言本，再继续。
+主判据：source.kind === "compact-checkpoint"
+没有 source 时才用兜底：
+  同时包含 "automatically generated checkpoint"
+           "condensing an earlier span of the conversation to free up context"
 ```
 
-不写“已压缩”；事件是进程内的，丢了不重放，也不阻断会话。只对 `ownsSession` 成立、有 `自己.md` 的会话注入；agent 已 idle 时 `inject` 不唤醒，要等下一次输入。
+大小写不敏感、按字面匹配；**不裸认 `<compacted-summary>` 标签**。  
+命中后把提醒追加进同一步 `decision.messages`。  
+去重按 `source.compactionId` / 文本指纹；亮灯事件 `liangdeng/context-compressed` 保留为兜底，事件按 120 秒窗口去重。
+
+**启动/重载种子**：一个 session 第一次 pre-step 时，历史里已有的旧 compaction 只记为已见、不注入；之后的新 compactionId 才触发。
+
+**优先级**：`source.kind=compact-checkpoint` 优先于 A+B 兜底；即使历史表面里旧的 A+B 引用消息排在新 compaction 后面，也不会抢占。真实 pre-step 诊断写 `$DSH_HOME/dsh-yesterday-today-tomorrow/context-pre-step.log`（historyLength / decisionLength / match / key / allowed）。
+
+命中后注入：
+
+```txt
+上下文刚经过压缩（这是 DSH 的自动检查点，不是你自己写的 检查点 文件）。
+先把手上这一轮做完；做完后，再回看检查点与自己的记录（按 A34），然后继续。
+不用为了回看中断现在的工作。
+```
+
+不写“已压缩”；事件丢了不重放，也不阻断会话。只对 `ownsSession` 成立、有 `自己.md` 的会话注入；agent 已 idle 时兜底事件 `inject` 不唤醒，要等下一次输入。
+
+**接管边界**：某个 session 一旦由 pre-step 接管过压缩，亮灯事件在该 session 永久不再注入（`last.source='pre'` 直接 false，不是只挡 120 秒）；以后“没有 DSH 压缩消息、只有百分比掉”的压缩（手动清空/删消息），该 session 的亮灯兜底不会再触发。
 
 ### 手动触发（不依赖 pct）
 
@@ -130,6 +143,7 @@ $DSH_HOME/dsh-yesterday-today-tomorrow/settings.json
 ## 已知未验（简短）
 
 - 真实 60%：插件不接，这是亮灯那边的事。
+- **pre-step 接管边界**：某个 session 一旦由 pre-step 接管过压缩，亮灯事件在该 session 永久不再注入（`last.source === 'pre'` 直接 false，不是只挡 120 秒）；以后如果出现“没有 DSH 压缩消息、只有百分比掉”的压缩（手动清空/删消息），该 session 的亮灯兜底不会再触发。
 - 设置目前是全局一份，还没按工作区分。
 - 默认模板位置为 `伙伴们`（字段可改）。
 
@@ -142,8 +156,8 @@ $DSH_HOME/dsh-yesterday-today-tomorrow/settings.json
 - 自动写自己/昨天；
 - 自动清空；
 - 不替用户决定“该休息”；
-- 不监听亮灯/60% 自动写检查点。
+- 不监听 60% 自动写检查点；亮灯压缩事件只作上述兜底。
 
 ## 版本
 
-0.15.0
+0.16.5
