@@ -50,6 +50,14 @@ dsh plugin --profile <profile> add dsh-yesterday-today-tomorrow
 
 自己/昨天的**内容**仍读文件，不塞 system prompt。
 
+## 情绪（可选附注）
+
+- 每次回读路径：`自己.md` → `昨天.md` → 同目录 `情绪词表.md`（若存在；可与昨天一起读）。
+- 路径按 `settings.templateRoot` 拼：公开版默认 `伙伴们/<name>/情绪词表.md`，本地可把 `templateRoot` 配成自己的目录名。
+- 没有词表时只读自己 / 昨天：**不报错、不自动创建**；只给路径与可选许可，不把整张词表注入 prompt。
+- 起名建档的新伙伴会得到四份模板：`自己.md`、`昨天.md`、`笔记本.md`、`情绪词表.md`；词表只给空表与许可，不预填具体词 / 分类 / 性格，已存在的文件不覆盖。
+- 可选许可：全说 / 说一部分 / 有但不想说 / 不说 / 没有 / 不确定；不是任务、不要求每次、不评分、不影响评价。
+
 ## 上下文压缩
 
 优先在 `agent/pre-step` 里识别 DSH 压缩后的 user message；真实压缩消息在 `agent.session.deriveMessages()` 的历史里，不一定在 `decision.messages`，所以两处都扫：
@@ -160,4 +168,4 @@ $DSH_HOME/dsh-yesterday-today-tomorrow/settings.json
 
 ## 版本
 
-0.16.5
+0.16.7

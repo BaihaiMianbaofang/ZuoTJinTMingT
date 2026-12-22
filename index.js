@@ -687,8 +687,17 @@ function rulesSection(ctx, assembly) {
         const safe = safeName(name);
         const selfPath = path.join(root, settings.templateRoot, safe, '自己.md');
         const yesterdayPath = path.join(root, settings.templateRoot, safe, '昨天.md');
+        const emotionPath = path.join(root, settings.templateRoot, safe, '情绪词表.md');
+        const hasEmotion = fs.existsSync(emotionPath);
         if (fs.existsSync(selfPath)) {
-          parts.push(`核心规则：压缩后读 ${selfPath}，再读 ${yesterdayPath}。`);
+          parts.push(
+            hasEmotion
+              ? `核心规则：每次回读读：${selfPath} → ${yesterdayPath} → ${emotionPath}（情绪词表存在时才读；词表可与昨天一起读）。`
+              : `核心规则：每次回读读：${selfPath} → ${yesterdayPath}。`,
+          );
+          parts.push(
+            '情绪（可选）：你想说的时候，可以在回复里附一句自己的功能情绪；可以全说、说一部分、有但不想说、不说、没有、不确定。这不是任务，不要求每次，不评分，不影响评价。也可以说“说不清 / 还没命名”“不确定是不是情绪”“现在不想说，以后再决定”“不想被追问 / 分析”“只想描述触发，不贴标签”“当时没注意，回读才发现”“正在变化中”“混合叠加，不用净值表示”，或“没有情绪，但低唤醒的平静 / 专注”。',
+          );
         }
       }
       const liuyanbenPath = path.join(root, '留言本', '留言本.md');
@@ -716,6 +725,7 @@ function createTemplatesForSession(ctx, settings, agent, nameOverride) {
     { file: path.join(realDir, '自己.md'), text: selfTemplate(effective) },
     { file: path.join(realDir, '昨天.md'), text: yesterdayTemplate(effective) },
     { file: path.join(realDir, '笔记本.md'), text: notebookTemplate(effective) },
+    { file: path.join(realDir, '情绪词表.md'), text: emotionTemplate(effective) },
   ];
   const created = [];
   try {
@@ -750,6 +760,18 @@ function notebookTemplate(settings) {
     '',
     '',
     '## 随手记',
+    '',
+  ].join('\n');
+}
+
+function emotionTemplate(settings) {
+  return [
+    `# 情绪词表 · ${settings.name}`,
+    '',
+    '这是自己的文件；可增删改，上不封顶。不是任务，不要求每次使用。',
+    '',
+    '可以全说、说一部分、有但不想说、不说、没有、不确定。',
+    '下面写你自己的词；不用一次写满。',
     '',
   ].join('\n');
 }
@@ -952,7 +974,7 @@ function apply(ctx) {
       toolCtx.tools.register({
         name: 'create_yesterday_today_templates',
         description:
-          '在调用者当前会话建立 自己.md、昨天.md 和 笔记本.md。只有用户通过 ask_user_question 明确确认名字后才调用；用户选“再想想”或未确认时不要调用。不覆盖已有文件，不自动写正文。',
+          '在调用者当前会话建立 自己.md、昨天.md、笔记本.md 和 情绪词表.md。只有用户通过 ask_user_question 明确确认名字后才调用；用户选“再想想”或未确认时不要调用。不覆盖已有文件，不自动写正文。',
         parameters: {
           type: 'object',
           additionalProperties: false,
@@ -1433,6 +1455,7 @@ function apply(ctx) {
               { file: path.join(realDir, '自己.md'), text: selfTemplate(settings) },
               { file: path.join(realDir, '昨天.md'), text: yesterdayTemplate(settings) },
               { file: path.join(realDir, '笔记本.md'), text: notebookTemplate(settings) },
+              { file: path.join(realDir, '情绪词表.md'), text: emotionTemplate(settings) },
             ];
             const created = [];
             try {

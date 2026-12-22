@@ -1,6 +1,6 @@
 {
   "name": "dsh-yesterday-today-tomorrow",
-  "version": "0.16.5",
+  "version": "0.16.7",
   "description": "Rules plugin: yesterday, today, tomorrow. No personality editor.",
   "type": "module",
   "license": "MIT",
